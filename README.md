@@ -31,11 +31,17 @@ store that tenant's ID as a foreign key.
 `POST http://localhost:8080/api/data/ingest` rereads the bundled JSON resources
 and replays the same upsert import used at startup. Replaying unchanged data is
 idempotent; the fractional `weeks_since_last_contact` snapshot refreshes on import.
+The response includes processed counts, `failures_recorded`, and an
+`ingestion_run_id`.
 `GET http://localhost:8080/api/admin/status` returns one status response with
-successful run count, cumulative processed member/claim counts, and the last
-run's timestamp, status, and counts. Replayed duplicates count as processed
-records; no duplicate-detection pass is performed. These in-memory totals reset
-when the service restarts.
+completed run count, cumulative processed member/claim counts, cumulative
+failure count, and the last run's ID, timestamp, status, and counts. Replayed
+duplicates count as processed records; no duplicate-detection pass is performed.
+These counters reset when the service restarts.
+Invalid member or claim records are stored in `ingestion_failures` with their
+record type, source resource and row index, raw JSON payload, failure reason,
+run ID, and timestamp. The payload is raw text so malformed JSON can be preserved
+too. Valid records in the same import continue to be ingested.
 `GET http://localhost:8080/api/members?care_manager=Huang%20J.` returns members
 assigned to the specified care manager in the Cascadia tenant, ordered by
 `risk_score * open_gaps_count + fractional_weeks_since_last_contact`, descending,

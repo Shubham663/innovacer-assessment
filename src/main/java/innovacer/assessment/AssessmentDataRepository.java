@@ -5,13 +5,17 @@ import innovacer.assessment.response.AssessmentDataResponse;
 import innovacer.assessment.response.ClaimRecord;
 import innovacer.assessment.response.MemberData;
 import innovacer.assessment.response.MemberRecord;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.BatchUpdateException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Instant;
@@ -67,6 +71,12 @@ public class AssessmentDataRepository {
             INSERT INTO claims (member_key, member_id, code, service_date, received_date, note)
             VALUES (?, ?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE member_id = VALUES(member_id), note = VALUES(note)
+            """;
+
+    private static final String INSERT_INGESTION_FAILURE = """
+            INSERT INTO ingestion_failures (
+                ingestion_run_id, record_type, source_resource, record_index, payload, failure_reason
+            ) VALUES (?, ?, ?, ?, ?, ?)
             """;
 
     private final JdbcTemplate jdbcTemplate;
@@ -172,16 +182,43 @@ public class AssessmentDataRepository {
     }
 
     @Transactional
-    public void saveAll(List<MemberData> members, List<ClaimData> claims) {
+    public IngestionSaveResult saveAll(
+            List<IngestionRecord<MemberData>> members,
+            List<IngestionRecord<ClaimData>> claims,
+            List<IngestionFailure> failures,
+            String ingestionRunId) {
         Instant asOf = Instant.now();
         Long tenantId = getCascadiaTenantId();
-        for (MemberData member : members) {
-            String phone = requirePhone(member);
+        List<IngestionFailure> allFailures = new ArrayList<>(failures);
+        int membersProcessed = 0;
+        for (IngestionRecord<MemberData> memberRecord : members) {
+            MemberData member = memberRecord.data();
+            String phone = member.phone() == null ? "" : member.phone().trim();
             String phoneKey = phone.replaceAll("\\D", "");
-            if (phoneKey.isEmpty()) {
-                throw new IllegalArgumentException("Member phone must contain at least one digit");
+            if (member.memberKey() == null || member.memberKey().isBlank()
+                    || member.firstName() == null || member.firstName().isBlank()
+                    || member.lastName() == null || member.lastName().isBlank()
+                    || phone.length() > 32 || phoneKey.isEmpty() || phoneKey.length() > 20) {
+                allFailures.add(new IngestionFailure(
+                        "member",
+                        memberRecord.sourceResource(),
+                        memberRecord.recordIndex(),
+                        memberRecord.payload(),
+                        "Required member fields are missing or phone is invalid"));
+                continue;
             }
-            RankingMetrics ranking = calculateRanking(member, asOf);
+            RankingMetrics ranking;
+            try {
+                ranking = calculateRanking(member, asOf);
+            } catch (IllegalArgumentException exception) {
+                allFailures.add(new IngestionFailure(
+                        "member",
+                        memberRecord.sourceResource(),
+                        memberRecord.recordIndex(),
+                        memberRecord.payload(),
+                        exception.getMessage()));
+                continue;
+            }
 
             jdbcTemplate.update(
                     UPSERT_MEMBER,
@@ -208,6 +245,7 @@ public class AssessmentDataRepository {
                     Long.class,
                     phoneKey);
             jdbcTemplate.update(UPSERT_MEMBER_KEY, member.memberKey(), memberId);
+            membersProcessed++;
         }
 
         Map<String, Long> memberIdsByKey = jdbcTemplate.query(
@@ -222,23 +260,138 @@ public class AssessmentDataRepository {
                     return memberIds;
                 });
 
-        List<Object[]> claimValues = new ArrayList<>(claims.size());
-        for (ClaimData claim : claims) {
+        List<IngestionRecord<ClaimData>> claimsToInsert = new ArrayList<>(claims.size());
+        Map<String, Long> claimMemberIds = new HashMap<>();
+        for (IngestionRecord<ClaimData> claimRecord : claims) {
+            ClaimData claim = claimRecord.data();
             Long memberId = memberIdsByKey.get(claim.memberKey());
             if (memberId == null) {
-                throw new IllegalStateException(
-                        "No member mapping found for claim member_key " + claim.memberKey());
+                allFailures.add(new IngestionFailure(
+                        "claim",
+                        claimRecord.sourceResource(),
+                        claimRecord.recordIndex(),
+                        claimRecord.payload(),
+                        "No member mapping found for member_key " + claim.memberKey()));
+                continue;
             }
-            claimValues.add(new Object[]{
-                    claim.memberKey(),
-                    memberId,
-                    claim.code(),
-                    claim.serviceDate(),
-                    claim.receivedDate(),
-                    claim.note()
+            claimsToInsert.add(claimRecord);
+            claimMemberIds.put(claimRecordKey(claimRecord), memberId);
+        }
+        int claimsProcessed = insertClaims(claimsToInsert, claimMemberIds, allFailures);
+        insertFailures(ingestionRunId, allFailures);
+        return new IngestionSaveResult(membersProcessed, claimsProcessed, allFailures.size());
+    }
+
+    private int insertClaims(
+            List<IngestionRecord<ClaimData>> claims,
+            Map<String, Long> memberIds,
+            List<IngestionFailure> failures) {
+        if (claims.isEmpty()) {
+            return 0;
+        }
+
+        List<Object[]> claimValues = claims.stream()
+                .map(record -> claimValues(record.data(), memberIds.get(claimRecordKey(record))))
+                .toList();
+        int[] updateCounts;
+        String batchFailureReason = null;
+        try {
+            updateCounts = jdbcTemplate.batchUpdate(UPSERT_CLAIM, claimValues);
+        } catch (DataAccessException exception) {
+            updateCounts = batchUpdateCounts(exception);
+            batchFailureReason = "Batch update failed: " + exception.getMessage();
+        }
+
+        List<Integer> retryIndexes = new ArrayList<>();
+        int processed = 0;
+        for (int index = 0; index < claims.size(); index++) {
+            if (updateCounts == null
+                    || index >= updateCounts.length
+                    || updateCounts[index] == Statement.EXECUTE_FAILED) {
+                retryIndexes.add(index);
+                continue;
+            }
+            processed++;
+        }
+        if (!retryIndexes.isEmpty() && batchFailureReason == null) {
+            batchFailureReason = "Batch update did not confirm every claim";
+        }
+
+        for (int index : retryIndexes) {
+            IngestionRecord<ClaimData> claimRecord = claims.get(index);
+            try {
+                jdbcTemplate.update(
+                        UPSERT_CLAIM,
+                        claimValues(claimRecord.data(), memberIds.get(claimRecordKey(claimRecord))));
+                processed++;
+            } catch (DataAccessException exception) {
+                failures.add(new IngestionFailure(
+                        "claim",
+                        claimRecord.sourceResource(),
+                        claimRecord.recordIndex(),
+                        claimRecord.payload(),
+                        "Claim database upsert failed after batch retry: "
+                                + exception.getMessage()
+                                + (batchFailureReason == null ? "" : "; " + batchFailureReason)));
+            }
+        }
+        return processed;
+    }
+
+    private int[] batchUpdateCounts(DataAccessException exception) {
+        for (Throwable cause = exception; cause != null; cause = cause.getCause()) {
+            if (cause instanceof BatchUpdateException batchException) {
+                return batchException.getUpdateCounts();
+            }
+            if (cause instanceof SQLException sqlException) {
+                for (SQLException next = sqlException.getNextException();
+                     next != null;
+                     next = next.getNextException()) {
+                    if (next instanceof BatchUpdateException batchException) {
+                        return batchException.getUpdateCounts();
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private Object[] claimValues(ClaimData claim, Long memberId) {
+        return new Object[]{
+                claim.memberKey(),
+                memberId,
+                claim.code(),
+                claim.serviceDate(),
+                claim.receivedDate(),
+                claim.note()
+        };
+    }
+
+    private String claimRecordKey(IngestionRecord<ClaimData> claimRecord) {
+        return claimRecord.sourceResource() + ":" + claimRecord.recordIndex();
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void saveFailures(String ingestionRunId, List<IngestionFailure> failures) {
+        insertFailures(ingestionRunId, failures);
+    }
+
+    private void insertFailures(String ingestionRunId, List<IngestionFailure> failures) {
+        if (failures.isEmpty()) {
+            return;
+        }
+        List<Object[]> failureValues = new ArrayList<>(failures.size());
+        for (IngestionFailure failure : failures) {
+            failureValues.add(new Object[]{
+                    ingestionRunId,
+                    failure.recordType(),
+                    failure.sourceResource(),
+                    failure.recordIndex(),
+                    failure.payload(),
+                    failure.failureReason()
             });
         }
-        jdbcTemplate.batchUpdate(UPSERT_CLAIM, claimValues);
+        jdbcTemplate.batchUpdate(INSERT_INGESTION_FAILURE, failureValues);
     }
 
     private Long getCascadiaTenantId() {
@@ -246,14 +399,6 @@ public class AssessmentDataRepository {
                 "SELECT tenant_id FROM tenants WHERE tenant_name = ?",
                 Long.class,
                 CASCADIA_TENANT_NAME);
-    }
-
-    private String requirePhone(MemberData member) {
-        if (member.phone() == null || member.phone().isBlank()) {
-            throw new IllegalArgumentException(
-                    "Member " + member.memberKey() + " has no phone for identity matching");
-        }
-        return member.phone().trim();
     }
 
     private RankingMetrics calculateRanking(MemberData member, Instant asOf) {

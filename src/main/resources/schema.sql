@@ -55,3 +55,16 @@ CREATE TABLE IF NOT EXISTS claims (
         ON UPDATE CASCADE ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS ingestion_failures (
+    failure_id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    ingestion_run_id CHAR(36) NOT NULL,
+    record_type ENUM('member', 'claim') NOT NULL,
+    source_resource VARCHAR(255) NOT NULL,
+    record_index INT,
+    payload LONGTEXT NOT NULL,
+    failure_reason TEXT NOT NULL,
+    failed_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    INDEX idx_ingestion_failures_run (ingestion_run_id),
+    INDEX idx_ingestion_failures_type_time (record_type, failed_at)
+);
+
