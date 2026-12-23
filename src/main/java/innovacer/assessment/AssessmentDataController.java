@@ -2,6 +2,7 @@ package innovacer.assessment;
 
 import innovacer.assessment.response.AssessmentDataResponse;
 import innovacer.assessment.response.DataImportResult;
+import innovacer.assessment.response.IngestionFailureRecord;
 import innovacer.assessment.response.IngestionStatusResponse;
 import innovacer.assessment.response.MemberRecord;
 import org.springframework.http.HttpStatus;
@@ -36,6 +37,11 @@ public class AssessmentDataController {
     @GetMapping("/api/admin/status")
     public IngestionStatusResponse getIngestionStatus() {
         return resourceDataService.getIngestionStatus();
+    }
+
+    @GetMapping("/api/admin/failures")
+    public List<IngestionFailureRecord> getIngestionFailures() {
+        return assessmentDataRepository.getIngestionFailures();
     }
 
     @GetMapping("/api/members/{memberKey}")

@@ -38,6 +38,8 @@ completed run count, cumulative processed member/claim counts, cumulative
 failure count, and the last run's ID, timestamp, status, and counts. Replayed
 duplicates count as processed records; no duplicate-detection pass is performed.
 These counters reset when the service restarts.
+`GET http://localhost:8080/api/admin/failures` returns all stored failure
+records as a plain JSON list, newest first.
 Invalid member or claim records are stored in `ingestion_failures` with their
 record type, source resource and row index, raw JSON payload, failure reason,
 run ID, and timestamp. The payload is raw text so malformed JSON can be preserved

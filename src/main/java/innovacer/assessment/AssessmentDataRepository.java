@@ -5,6 +5,7 @@ import innovacer.assessment.response.AssessmentDataResponse;
 import innovacer.assessment.response.ClaimRecord;
 import innovacer.assessment.response.MemberData;
 import innovacer.assessment.response.MemberRecord;
+import innovacer.assessment.response.IngestionFailureRecord;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
@@ -90,6 +91,26 @@ public class AssessmentDataRepository {
     @Transactional(readOnly = true)
     public AssessmentDataResponse getAllData() {
         return new AssessmentDataResponse(readMembers(), readClaims());
+    }
+
+    @Transactional(readOnly = true)
+    public List<IngestionFailureRecord> getIngestionFailures() {
+        String sql = """
+                SELECT failure_id, ingestion_run_id, record_type, source_resource,
+                       record_index, payload, failure_reason, failed_at
+                FROM ingestion_failures
+                ORDER BY failed_at DESC, failure_id DESC
+                """;
+        return jdbcTemplate.query(sql, (resultSet, rowNumber) ->
+                new IngestionFailureRecord(
+                        resultSet.getLong("failure_id"),
+                        resultSet.getString("ingestion_run_id"),
+                        resultSet.getString("record_type"),
+                        resultSet.getString("source_resource"),
+                        resultSet.getObject("record_index", Integer.class),
+                        resultSet.getString("payload"),
+                        resultSet.getString("failure_reason"),
+                        resultSet.getTimestamp("failed_at").toInstant()));
     }
 
     @Transactional(readOnly = true)
