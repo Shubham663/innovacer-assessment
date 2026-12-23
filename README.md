@@ -14,10 +14,40 @@ docker compose up
 On Windows, run `.\mvnw.cmd spring-boot:build-image` instead of `./mvnw`, and
 copy `.env.example` to `.env` in Explorer or with `Copy-Item`.
 
-The service listens on port 8080. `GET http://localhost:8080/api/data` returns
-all member pages and recent claims loaded from the JSON resources. On startup,
-the same member and claim records are upserted into MySQL tables. The database
-uses a Docker volume, and port 3306 is not published to the host.
+The service listens on port 8080. On startup, member and claim records are
+upserted into MySQL. `GET http://localhost:8080/api/data` returns the persisted
+records from MySQL, including each member's `member_id` and mapped `member_keys`,
+and each claim's `member_id`. The database uses a Docker volume, and port 3306
+is not published to the host.
+Health and Kubernetes-style probes are available at
+`GET http://localhost:8080/actuator/health`,
+`GET http://localhost:8080/actuator/health/liveness`, and
+`GET http://localhost:8080/actuator/health/readiness`. Readiness includes the
+database health check.
+`GET http://localhost:8080/api/members/SYN-M-494176` resolves the source key
+through `member_keys` and returns the associated member record.
+The initial schema seeds a `tenants` table with `Cascadia`, and imported members
+store that tenant's ID as a foreign key.
+`POST http://localhost:8080/api/data/ingest` rereads the bundled JSON resources
+and replays the same upsert import used at startup. Replaying unchanged data is
+idempotent; the fractional `weeks_since_last_contact` snapshot refreshes on import.
+`GET http://localhost:8080/api/admin/status` returns one status response with
+successful run count, cumulative processed member/claim counts, and the last
+run's timestamp, status, and counts. Replayed duplicates count as processed
+records; no duplicate-detection pass is performed. These in-memory totals reset
+when the service restarts.
+`GET http://localhost:8080/api/members?care_manager=Huang%20J.` returns members
+assigned to the specified care manager in the Cascadia tenant, ordered by
+`risk_score * open_gaps_count + fractional_weeks_since_last_contact`, descending,
+with at most 12 results. The indexed ranking key is the equivalent
+time-independent value `risk_score * open_gaps_count - last_contact_epoch / 604800`;
+the current-time component is common to every member and therefore does not
+change their ordering. The key is stored with decimal precision and refreshed
+when the member's ranking inputs are ingested or updated, so no query-time score
+or rank calculation is needed. The initial schema defines the week snapshot and
+ranking key as decimal columns.
+An optional exact full-name filter is available for bookmarked member lists:
+`GET http://localhost:8080/api/members?care_manager=Huang%20J.&name=Malik%20Nakashima`.
 Members are deduplicated by a normalized phone key while the original phone is
 stored as text. `member_keys` maps each source `member_key` to a `member_id`,
 and claims store both values with a foreign key enforcing that mapping.

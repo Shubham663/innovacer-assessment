@@ -1,5 +1,15 @@
+CREATE TABLE IF NOT EXISTS tenants (
+    tenant_id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    tenant_name VARCHAR(100) NOT NULL UNIQUE
+);
+
+INSERT INTO tenants (tenant_name)
+VALUES ('Cascadia')
+ON DUPLICATE KEY UPDATE tenant_name = VALUES(tenant_name);
+
 CREATE TABLE IF NOT EXISTS members (
     member_id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    tenant_id BIGINT NOT NULL,
     phone VARCHAR(32) NOT NULL,
     phone_key VARCHAR(20) NOT NULL UNIQUE,
     first_name VARCHAR(100) NOT NULL,
@@ -7,14 +17,19 @@ CREATE TABLE IF NOT EXISTS members (
     sex VARCHAR(10),
     birth_year SMALLINT,
     preferred_language VARCHAR(12),
-    phone VARCHAR(32),
     care_manager VARCHAR(100),
     risk_score DECIMAL(6, 3),
     open_gaps JSON NOT NULL,
     last_contact_at VARCHAR(30),
     last_contact_outcome VARCHAR(50),
     outreach_consent VARCHAR(32),
-    enrollment_status VARCHAR(32)
+    enrollment_status VARCHAR(32),
+    weeks_since_last_contact DECIMAL(18, 6) NOT NULL,
+    ranking_key DECIMAL(24, 12) NOT NULL,
+    INDEX idx_members_tenant_care_manager_ranking (tenant_id, care_manager, ranking_key DESC, member_id),
+    CONSTRAINT fk_members_tenant
+        FOREIGN KEY (tenant_id) REFERENCES tenants (tenant_id)
+        ON UPDATE CASCADE ON DELETE RESTRICT
 );
 
 CREATE TABLE IF NOT EXISTS member_keys (
@@ -39,3 +54,4 @@ CREATE TABLE IF NOT EXISTS claims (
         FOREIGN KEY (member_key, member_id) REFERENCES member_keys (member_key, member_id)
         ON UPDATE CASCADE ON DELETE CASCADE
 );
+

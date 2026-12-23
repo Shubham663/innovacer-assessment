@@ -1,8 +1,8 @@
 package innovacer.assessment;
 
 import innovacer.assessment.response.ClaimsResponse;
-import innovacer.assessment.response.AssessmentDataResponse;
-import innovacer.assessment.response.ClaimData;
+import innovacer.assessment.response.DataImportResult;
+import innovacer.assessment.response.IngestionStatusResponse;
 import innovacer.assessment.response.MemberData;
 import innovacer.assessment.response.MembersResponse;
 import org.springframework.boot.CommandLineRunner;
@@ -13,6 +13,7 @@ import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -29,6 +30,8 @@ public class ResourceDataService implements CommandLineRunner {
     private final AssessmentDataRepository assessmentDataRepository;
     private final List<MembersResponse> memberPages;
     private final ClaimsResponse claimsResponse;
+    private volatile IngestionStatusResponse ingestionStatus =
+            new IngestionStatusResponse(0, 0, 0, null, "not_run", null, null);
 
     public ResourceDataService(
             ObjectMapper objectMapper,
@@ -39,17 +42,77 @@ public class ResourceDataService implements CommandLineRunner {
         this.claimsResponse = loadClaims();
     }
 
-    public AssessmentDataResponse getAllData() {
-        return new AssessmentDataResponse(memberPages, claimsResponse.claims());
+    @Override
+    public synchronized void run(String... args) {
+        beginRun();
+        try {
+            DataImportResult result = importRecords(memberPages, claimsResponse);
+            recordSuccessfulRun(result);
+            System.out.printf(
+                    "Saved %d members and %d claims to MySQL.%n",
+                    result.membersProcessed(),
+                    result.claimsProcessed());
+        } catch (RuntimeException exception) {
+            recordFailedRun();
+            throw exception;
+        }
     }
 
-    @Override
-    public void run(String... args) {
-        List<MemberData> members = memberPages.stream()
+    public synchronized DataImportResult reimportRecordsFromResources() throws IOException {
+        beginRun();
+        try {
+            DataImportResult result = importRecords(loadMembers(), loadClaims());
+            recordSuccessfulRun(result);
+            return result;
+        } catch (IOException | RuntimeException exception) {
+            recordFailedRun();
+            throw exception;
+        }
+    }
+
+    public IngestionStatusResponse getIngestionStatus() {
+        return ingestionStatus;
+    }
+
+    private DataImportResult importRecords(List<MembersResponse> pages, ClaimsResponse claims) {
+        List<MemberData> members = pages.stream()
                 .flatMap(response -> response.members().stream())
                 .toList();
-        assessmentDataRepository.saveAll(members, claimsResponse.claims());
-        System.out.printf("Saved %d members and %d claims to MySQL.%n", members.size(), claimsResponse.claims().size());
+        assessmentDataRepository.saveAll(members, claims.claims());
+        return new DataImportResult(members.size(), claims.claims().size());
+    }
+
+    private void beginRun() {
+        ingestionStatus = new IngestionStatusResponse(
+                ingestionStatus.successfulRuns(),
+                ingestionStatus.membersProcessedTotal(),
+                ingestionStatus.claimsProcessedTotal(),
+                Instant.now(),
+                "running",
+                null,
+                null);
+    }
+
+    private void recordSuccessfulRun(DataImportResult result) {
+        ingestionStatus = new IngestionStatusResponse(
+                ingestionStatus.successfulRuns() + 1,
+                ingestionStatus.membersProcessedTotal() + result.membersProcessed(),
+                ingestionStatus.claimsProcessedTotal() + result.claimsProcessed(),
+                Instant.now(),
+                "success",
+                result.membersProcessed(),
+                result.claimsProcessed());
+    }
+
+    private void recordFailedRun() {
+        ingestionStatus = new IngestionStatusResponse(
+                ingestionStatus.successfulRuns(),
+                ingestionStatus.membersProcessedTotal(),
+                ingestionStatus.claimsProcessedTotal(),
+                Instant.now(),
+                "failed",
+                0,
+                0);
     }
 
     private List<MembersResponse> loadMembers() throws IOException {

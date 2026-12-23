@@ -1,24 +1,45 @@
 package innovacer.assessment;
 
 import innovacer.assessment.response.ClaimData;
+import innovacer.assessment.response.AssessmentDataResponse;
+import innovacer.assessment.response.ClaimRecord;
 import innovacer.assessment.response.MemberData;
+import innovacer.assessment.response.MemberRecord;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
 
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
 @Repository
 public class AssessmentDataRepository {
 
+    private static final String CASCADIA_TENANT_NAME = "Cascadia";
+    private static final BigDecimal SECONDS_PER_WEEK = BigDecimal.valueOf(604_800);
+    private static final int EPOCH_WEEKS_SCALE = 12;
+
     private static final String UPSERT_MEMBER = """
             INSERT INTO members (
-                phone, phone_key, first_name, last_name, sex, birth_year,
+                tenant_id, phone, phone_key, first_name, last_name, sex, birth_year,
                 preferred_language, care_manager, risk_score, open_gaps,
-                last_contact_at, last_contact_outcome, outreach_consent, enrollment_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                last_contact_at, last_contact_outcome, outreach_consent, enrollment_status,
+                weeks_since_last_contact, ranking_key
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE
+                tenant_id = VALUES(tenant_id),
                 phone = VALUES(phone),
                 first_name = VALUES(first_name),
                 last_name = VALUES(last_name),
@@ -31,7 +52,9 @@ public class AssessmentDataRepository {
                 last_contact_at = VALUES(last_contact_at),
                 last_contact_outcome = VALUES(last_contact_outcome),
                 outreach_consent = VALUES(outreach_consent),
-                enrollment_status = VALUES(enrollment_status)
+                enrollment_status = VALUES(enrollment_status),
+                weeks_since_last_contact = VALUES(weeks_since_last_contact),
+                ranking_key = VALUES(ranking_key)
             """;
 
     private static final String UPSERT_MEMBER_KEY = """
@@ -54,17 +77,115 @@ public class AssessmentDataRepository {
         this.objectMapper = objectMapper;
     }
 
+    @Transactional(readOnly = true)
+    public AssessmentDataResponse getAllData() {
+        return new AssessmentDataResponse(readMembers(), readClaims());
+    }
+
+    @Transactional(readOnly = true)
+    public Optional<MemberRecord> getMemberByKey(String memberKey) {
+        String sql = """
+                SELECT m.member_id,
+                       COALESCE(
+                           (SELECT JSON_ARRAYAGG(mk.member_key)
+                            FROM member_keys mk
+                            WHERE mk.member_id = m.member_id),
+                           JSON_ARRAY()
+                       ) AS member_keys,
+                       m.first_name, m.last_name, m.sex, m.birth_year,
+                       m.preferred_language, m.phone, m.care_manager, m.risk_score,
+                       m.open_gaps, m.last_contact_at, m.last_contact_outcome,
+                       m.outreach_consent, m.enrollment_status
+                FROM member_keys requested_key
+                JOIN members m ON m.member_id = requested_key.member_id
+                WHERE requested_key.member_key = ?
+                """;
+        return jdbcTemplate.query(sql, (resultSet, rowNumber) -> new MemberRecord(
+                resultSet.getLong("member_id"),
+                readStringArray(resultSet.getString("member_keys")),
+                resultSet.getString("first_name"),
+                resultSet.getString("last_name"),
+                resultSet.getString("sex"),
+                resultSet.getObject("birth_year", Integer.class),
+                resultSet.getString("preferred_language"),
+                resultSet.getString("phone"),
+                resultSet.getString("care_manager"),
+                resultSet.getObject("risk_score", Double.class),
+                readStringArray(resultSet.getString("open_gaps")),
+                resultSet.getString("last_contact_at"),
+                resultSet.getString("last_contact_outcome"),
+                resultSet.getString("outreach_consent"),
+                resultSet.getString("enrollment_status")),
+                memberKey).stream().findFirst();
+    }
+
+    @Transactional(readOnly = true)
+    public List<MemberRecord> getMembersByCareManager(String careManager, String name) {
+        Long tenantId = getCascadiaTenantId();
+        String nameCondition = name == null
+                ? ""
+                : " AND CONCAT(first_name, ' ', last_name) = ?";
+        String sql = """
+                WITH top_members AS (
+                    SELECT member_id, ranking_key
+                    FROM members
+                    WHERE tenant_id = ? AND care_manager = ?
+                """ + nameCondition + """
+                    ORDER BY ranking_key DESC, member_id
+                    LIMIT 12
+                )
+                SELECT m.member_id,
+                       COALESCE(
+                           (SELECT JSON_ARRAYAGG(mk.member_key)
+                            FROM member_keys mk
+                            WHERE mk.member_id = m.member_id),
+                           JSON_ARRAY()
+                       ) AS member_keys,
+                       m.first_name, m.last_name, m.sex, m.birth_year,
+                       m.preferred_language, m.phone, m.care_manager, m.risk_score,
+                       m.open_gaps, m.last_contact_at, m.last_contact_outcome,
+                       m.outreach_consent, m.enrollment_status
+                FROM top_members ranked
+                JOIN members m ON m.member_id = ranked.member_id
+                ORDER BY ranked.ranking_key DESC, ranked.member_id
+                """;
+        Object[] queryParameters = name == null
+                ? new Object[]{tenantId, careManager}
+                : new Object[]{tenantId, careManager, name};
+        return jdbcTemplate.query(sql, (resultSet, rowNumber) -> new MemberRecord(
+                    resultSet.getLong("member_id"),
+                    readStringArray(resultSet.getString("member_keys")),
+                    resultSet.getString("first_name"),
+                    resultSet.getString("last_name"),
+                    resultSet.getString("sex"),
+                    resultSet.getObject("birth_year", Integer.class),
+                    resultSet.getString("preferred_language"),
+                    resultSet.getString("phone"),
+                    resultSet.getString("care_manager"),
+                    resultSet.getObject("risk_score", Double.class),
+                    readStringArray(resultSet.getString("open_gaps")),
+                    resultSet.getString("last_contact_at"),
+                    resultSet.getString("last_contact_outcome"),
+                    resultSet.getString("outreach_consent"),
+                    resultSet.getString("enrollment_status")),
+                queryParameters);
+    }
+
     @Transactional
     public void saveAll(List<MemberData> members, List<ClaimData> claims) {
+        Instant asOf = Instant.now();
+        Long tenantId = getCascadiaTenantId();
         for (MemberData member : members) {
             String phone = requirePhone(member);
             String phoneKey = phone.replaceAll("\\D", "");
             if (phoneKey.isEmpty()) {
                 throw new IllegalArgumentException("Member phone must contain at least one digit");
             }
+            RankingMetrics ranking = calculateRanking(member, asOf);
 
             jdbcTemplate.update(
                     UPSERT_MEMBER,
+                    tenantId,
                     phone,
                     phoneKey,
                     member.firstName(),
@@ -78,7 +199,9 @@ public class AssessmentDataRepository {
                     member.lastContactAt(),
                     member.lastContactOutcome(),
                     member.outreachConsent(),
-                    member.enrollmentStatus());
+                    member.enrollmentStatus(),
+                    ranking.weeksSinceLastContact(),
+                    ranking.rankingKey());
 
             Long memberId = jdbcTemplate.queryForObject(
                     "SELECT member_id FROM members WHERE phone_key = ?",
@@ -87,25 +210,42 @@ public class AssessmentDataRepository {
             jdbcTemplate.update(UPSERT_MEMBER_KEY, member.memberKey(), memberId);
         }
 
+        Map<String, Long> memberIdsByKey = jdbcTemplate.query(
+                "SELECT member_key, member_id FROM member_keys",
+                resultSet -> {
+                    Map<String, Long> memberIds = new HashMap<>();
+                    while (resultSet.next()) {
+                        memberIds.put(
+                                resultSet.getString("member_key"),
+                                resultSet.getLong("member_id"));
+                    }
+                    return memberIds;
+                });
+
+        List<Object[]> claimValues = new ArrayList<>(claims.size());
         for (ClaimData claim : claims) {
-            List<Long> memberIds = jdbcTemplate.query(
-                    "SELECT member_id FROM member_keys WHERE member_key = ?",
-                    (resultSet, rowNumber) -> resultSet.getLong("member_id"),
-                    claim.memberKey());
-            if (memberIds.isEmpty()) {
+            Long memberId = memberIdsByKey.get(claim.memberKey());
+            if (memberId == null) {
                 throw new IllegalStateException(
                         "No member mapping found for claim member_key " + claim.memberKey());
             }
-
-            jdbcTemplate.update(
-                    UPSERT_CLAIM,
+            claimValues.add(new Object[]{
                     claim.memberKey(),
-                    memberIds.getFirst(),
+                    memberId,
                     claim.code(),
                     claim.serviceDate(),
                     claim.receivedDate(),
-                    claim.note());
+                    claim.note()
+            });
         }
+        jdbcTemplate.batchUpdate(UPSERT_CLAIM, claimValues);
+    }
+
+    private Long getCascadiaTenantId() {
+        return jdbcTemplate.queryForObject(
+                "SELECT tenant_id FROM tenants WHERE tenant_name = ?",
+                Long.class,
+                CASCADIA_TENANT_NAME);
     }
 
     private String requirePhone(MemberData member) {
@@ -114,5 +254,185 @@ public class AssessmentDataRepository {
                     "Member " + member.memberKey() + " has no phone for identity matching");
         }
         return member.phone().trim();
+    }
+
+    private RankingMetrics calculateRanking(MemberData member, Instant asOf) {
+        if (member.riskScore() == null) {
+            throw new IllegalArgumentException(
+                    "Member " + member.memberKey() + " has no risk_score for ranking");
+        }
+        if (member.openGaps() == null) {
+            throw new IllegalArgumentException(
+                    "Member " + member.memberKey() + " has no open_gaps for ranking");
+        }
+        if (member.lastContactAt() == null || member.lastContactAt().isBlank()) {
+            throw new IllegalArgumentException(
+                    "Member " + member.memberKey() + " has no last_contact_at for ranking");
+        }
+
+        Instant lastContact;
+        try {
+            lastContact = Instant.parse(member.lastContactAt());
+        } catch (DateTimeParseException exception) {
+            throw new IllegalArgumentException(
+                    "Member " + member.memberKey() + " has an invalid last_contact_at", exception);
+        }
+
+        BigDecimal contactEpochWeeks = epochWeeks(lastContact);
+        BigDecimal weeksSinceLastContact = epochWeeks(asOf).subtract(contactEpochWeeks);
+        BigDecimal rankingKey = BigDecimal.valueOf(member.riskScore())
+                .multiply(BigDecimal.valueOf(member.openGaps().size()))
+                .subtract(contactEpochWeeks);
+        return new RankingMetrics(
+                weeksSinceLastContact,
+                rankingKey);
+    }
+
+    private BigDecimal epochWeeks(Instant instant) {
+        BigDecimal epochSeconds = BigDecimal.valueOf(instant.getEpochSecond())
+                .add(BigDecimal.valueOf(instant.getNano(), 9));
+        return epochSeconds.divide(SECONDS_PER_WEEK, EPOCH_WEEKS_SCALE, RoundingMode.HALF_UP);
+    }
+
+    private record RankingMetrics(BigDecimal weeksSinceLastContact, BigDecimal rankingKey) {
+    }
+
+    private List<MemberRecord> readMembers() {
+        String sql = """
+                SELECT m.member_id, mk.member_key, m.first_name, m.last_name, m.sex,
+                       m.birth_year, m.preferred_language, m.phone, m.care_manager,
+                       m.risk_score, m.open_gaps, m.last_contact_at, m.last_contact_outcome,
+                       m.outreach_consent, m.enrollment_status
+                FROM members m
+                LEFT JOIN member_keys mk ON mk.member_id = m.member_id
+                ORDER BY m.member_id, mk.member_key
+                """;
+        return jdbcTemplate.query(sql, this::mapMembers);
+    }
+
+    private List<MemberRecord> mapMembers(ResultSet resultSet) throws SQLException {
+        Map<Long, MemberAccumulator> membersById = new LinkedHashMap<>();
+        while (resultSet.next()) {
+            long memberId = resultSet.getLong("member_id");
+            MemberAccumulator member = membersById.get(memberId);
+            if (member == null) {
+                member = readMember(resultSet, memberId);
+                membersById.put(memberId, member);
+            }
+            String memberKey = resultSet.getString("member_key");
+            if (memberKey != null) {
+                member.memberKeys.add(memberKey);
+            }
+        }
+        return membersById.values().stream()
+                .map(MemberAccumulator::toRecord)
+                .toList();
+    }
+
+    private MemberAccumulator readMember(ResultSet resultSet, long memberId) throws SQLException {
+        return new MemberAccumulator(
+                memberId,
+                resultSet.getString("first_name"),
+                resultSet.getString("last_name"),
+                resultSet.getString("sex"),
+                resultSet.getObject("birth_year", Integer.class),
+                resultSet.getString("preferred_language"),
+                resultSet.getString("phone"),
+                resultSet.getString("care_manager"),
+                resultSet.getObject("risk_score", Double.class),
+                readStringArray(resultSet.getString("open_gaps")),
+                resultSet.getString("last_contact_at"),
+                resultSet.getString("last_contact_outcome"),
+                resultSet.getString("outreach_consent"),
+                resultSet.getString("enrollment_status"));
+    }
+
+    private List<String> readStringArray(String json) {
+        String[] values = objectMapper.readValue(json, String[].class);
+        return List.copyOf(Arrays.asList(values));
+    }
+
+    private List<ClaimRecord> readClaims() {
+        String sql = """
+                SELECT claim_id, member_key, member_id, code, service_date, received_date, note
+                FROM claims
+                ORDER BY claim_id
+                """;
+        return jdbcTemplate.query(sql, (resultSet, rowNumber) -> new ClaimRecord(
+                resultSet.getLong("claim_id"),
+                resultSet.getString("member_key"),
+                resultSet.getLong("member_id"),
+                resultSet.getString("code"),
+                resultSet.getString("service_date"),
+                resultSet.getString("received_date"),
+                resultSet.getString("note")));
+    }
+
+    private static final class MemberAccumulator {
+        private final long memberId;
+        private final List<String> memberKeys = new ArrayList<>();
+        private final String firstName;
+        private final String lastName;
+        private final String sex;
+        private final Integer birthYear;
+        private final String preferredLanguage;
+        private final String phone;
+        private final String careManager;
+        private final Double riskScore;
+        private final List<String> openGaps;
+        private final String lastContactAt;
+        private final String lastContactOutcome;
+        private final String outreachConsent;
+        private final String enrollmentStatus;
+
+        private MemberAccumulator(
+                long memberId,
+                String firstName,
+                String lastName,
+                String sex,
+                Integer birthYear,
+                String preferredLanguage,
+                String phone,
+                String careManager,
+                Double riskScore,
+                List<String> openGaps,
+                String lastContactAt,
+                String lastContactOutcome,
+                String outreachConsent,
+                String enrollmentStatus) {
+            this.memberId = memberId;
+            this.firstName = firstName;
+            this.lastName = lastName;
+            this.sex = sex;
+            this.birthYear = birthYear;
+            this.preferredLanguage = preferredLanguage;
+            this.phone = phone;
+            this.careManager = careManager;
+            this.riskScore = riskScore;
+            this.openGaps = openGaps;
+            this.lastContactAt = lastContactAt;
+            this.lastContactOutcome = lastContactOutcome;
+            this.outreachConsent = outreachConsent;
+            this.enrollmentStatus = enrollmentStatus;
+        }
+
+        private MemberRecord toRecord() {
+            return new MemberRecord(
+                    memberId,
+                    List.copyOf(memberKeys),
+                    firstName,
+                    lastName,
+                    sex,
+                    birthYear,
+                    preferredLanguage,
+                    phone,
+                    careManager,
+                    riskScore,
+                    openGaps,
+                    lastContactAt,
+                    lastContactOutcome,
+                    outreachConsent,
+                    enrollmentStatus);
+        }
     }
 }
