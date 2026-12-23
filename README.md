@@ -69,3 +69,16 @@ the instance's **Advanced details → User data** when launching it. Update
 Docker, and Docker Compose, generates local database passwords, builds the
 image on the instance, and starts the service. Allow inbound port 8080 from
 trusted client IPs in the instance's security group.
+
+## Architecture
+
+For up to 5 million small records per tenant and 10,000 tenants, a single SQL
+database without sharding could work well. At 1 KB per record, that is
+5 million × 10,000 × 1 KB = 50 billion KB, or about 50 TB of raw data, before
+indexes, replicas, and other database overhead.
+
+For greater scale, we can evaluate sharding or NoSQL stores, while also
+considering how to support the required queries. When all records are already
+available, batches can be sent through a queue to decouple file reading from
+database load and provide better retry and dead-letter-queue mechanisms.
+
