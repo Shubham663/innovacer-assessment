@@ -24,7 +24,10 @@ services:
     restart: unless-stopped
     ports:
       - "8080:8080"
+    volumes:
+      - /home/ubuntu/ssl/keystore.p12:/app/certs/keystore.p12:ro
     environment:
+      SSL_KEYSTORE_PASSWORD: ${SSL_KEYSTORE_PASSWORD}
       SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/innovacer?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
       SPRING_DATASOURCE_USERNAME: innovacer_app
       SPRING_DATASOURCE_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
