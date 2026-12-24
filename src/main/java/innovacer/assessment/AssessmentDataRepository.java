@@ -20,6 +20,8 @@ import java.sql.BatchUpdateException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -216,9 +218,9 @@ public class AssessmentDataRepository {
             MemberData member = memberRecord.data();
             String phone = member.phone() == null ? "" : member.phone().trim();
             String phoneKey = phone.replaceAll("\\D", "");
+            String firstName = member.firstName() == null ? "" : member.firstName();
+            String lastName = member.lastName() == null ? "" : member.lastName();
             if (member.memberKey() == null || member.memberKey().isBlank()
-                    || member.firstName() == null || member.firstName().isBlank()
-                    || member.lastName() == null || member.lastName().isBlank()
                     || phone.length() > 32 || phoneKey.isEmpty() || phoneKey.length() > 20) {
                 allFailures.add(new IngestionFailure(
                         "member",
@@ -246,8 +248,8 @@ public class AssessmentDataRepository {
                     tenantId,
                     phone,
                     phoneKey,
-                    member.firstName(),
-                    member.lastName(),
+                    firstName,
+                    lastName,
                     member.sex(),
                     member.birthYear(),
                     member.preferredLanguage(),
@@ -438,7 +440,11 @@ public class AssessmentDataRepository {
 
         Instant lastContact;
         try {
-            lastContact = Instant.parse(member.lastContactAt());
+            try {
+                lastContact = Instant.parse(member.lastContactAt());
+            } catch (DateTimeParseException exception) {
+                lastContact = LocalDate.parse(member.lastContactAt()).atStartOfDay().toInstant(ZoneOffset.UTC);
+            }
         } catch (DateTimeParseException exception) {
             throw new IllegalArgumentException(
                     "Member " + member.memberKey() + " has an invalid last_contact_at", exception);

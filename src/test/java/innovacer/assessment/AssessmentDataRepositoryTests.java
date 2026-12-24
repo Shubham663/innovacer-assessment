@@ -55,6 +55,35 @@ class AssessmentDataRepositoryTests {
     }
 
     @Test
+    void storesNullNamesAsEmptyStringsWithoutRecordingAFailure() {
+        MemberData member = new MemberData(
+                "SYN-M-NULL-NAMES",
+                null,
+                null,
+                "F",
+                1942,
+                "en",
+                "5550109999",
+                "Huang J.",
+                0.7,
+                List.of("CBP"),
+                "2026-12-01T00:00:00Z",
+                "reached",
+                "granted",
+                "active");
+        IngestionSaveResult result = repository.saveAll(
+                List.of(new IngestionRecord<>(member, "test-members.json", 1, "{}")),
+                List.of(),
+                List.of(),
+                UUID.randomUUID().toString());
+
+        assertEquals(1, result.membersProcessed());
+        assertEquals(0, result.failuresRecorded());
+        assertEquals("", jdbcTemplate.queryForObject("SELECT first_name FROM members", String.class));
+        assertEquals("", jdbcTemplate.queryForObject("SELECT last_name FROM members", String.class));
+    }
+
+    @Test
     void returnsMembersInDescendingPriorityOrder() {
         saveMember(member("SYN-M-OLD", "Old", "5550104001", "2020-01-01T00:00:00Z", 0.1, List.of("A")));
         saveMember(member("SYN-M-MID", "Middle", "5550104002", "2026-12-20T00:00:00Z", 2.0,

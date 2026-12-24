@@ -4,6 +4,7 @@ import innovacer.assessment.response.ClaimData;
 import innovacer.assessment.response.DataImportResult;
 import innovacer.assessment.response.IngestionStatusResponse;
 import innovacer.assessment.response.MemberData;
+import innovacer.assessment.response.MemberV2Response;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
@@ -29,6 +30,7 @@ import java.util.UUID;
 public class ResourceDataService implements CommandLineRunner {
 
     private static final String MEMBERS_RESOURCE_PATTERN = "classpath*:members_page_*.json";
+    private static final String MEMBERS_V2_RESOURCE = "classpath:members_v2.json";
     private static final String CLAIMS_RESOURCE = "classpath:recent_claims.json";
     private static final Set<String> MEMBER_FIELDS = Set.of(
             "member_key", "first_name", "last_name", "sex", "birth_year",
@@ -36,6 +38,9 @@ public class ResourceDataService implements CommandLineRunner {
             "last_contact_at", "last_contact_outcome", "outreach_consent", "enrollment_status");
     private static final Set<String> CLAIM_FIELDS = Set.of(
             "member_key", "code", "service_date", "received_date", "note");
+    private static final Set<String> MEMBER_V2_FIELDS = Set.of(
+            "member_id", "record_updated_at", "demographics", "assignment", "risk",
+            "care_gaps", "last_contact", "preferences", "coverage");
 
     private final ResourcePatternResolver resourceResolver = new PathMatchingResourcePatternResolver();
     private final ObjectMapper objectMapper;
@@ -130,7 +135,6 @@ public class ResourceDataService implements CommandLineRunner {
         if (resources.length == 0) {
             failures.add(failure(
                     "member", MEMBERS_RESOURCE_PATTERN, null, "", "No member page resources found"));
-            return;
         }
 
         for (Resource resource : resources) {
@@ -155,6 +159,37 @@ public class ResourceDataService implements CommandLineRunner {
                 recordIndex++;
                 parseMember(node, source, recordIndex, members, failures);
             }
+        }
+        loadMembersV2(members, failures);
+    }
+
+    private void loadMembersV2(
+            List<IngestionRecord<MemberData>> members,
+            List<IngestionFailure> failures) {
+        Resource resource = resourceResolver.getResource(MEMBERS_V2_RESOURCE);
+        String source = "members_v2.json";
+        if (!resource.exists()) {
+            return;
+        }
+        String payload = readPayload(resource, "member", source, failures);
+        if (payload == null) {
+            return;
+        }
+        JsonNode root = parseRoot(payload, "member", source, failures);
+        if (root == null) {
+            return;
+        }
+        JsonNode data = !root.isObject() ? null : root.get("members");
+        if (data == null || !data.isArray()) {
+            failures.add(failure(
+                    "member", source, null, payload, "Expected a JSON object with an array field named 'members'"));
+            return;
+        }
+
+        int recordIndex = 0;
+        for (JsonNode node : data) {
+            recordIndex++;
+            parseMemberV2(node, source, recordIndex, members, failures);
         }
     }
 
@@ -237,12 +272,62 @@ public class ResourceDataService implements CommandLineRunner {
                     "member", source, recordIndex, payload, "Invalid member structure: " + errorMessage(exception)));
             return;
         }
-        validateMember(member, node, errors);
+        member = memberWithEmptyNames(member);
+        validateMember(member, node, errors, true);
         if (!errors.isEmpty()) {
             failures.add(failure("member", source, recordIndex, payload, String.join("; ", errors)));
             return;
         }
         members.add(new IngestionRecord<>(member, source, recordIndex, payload));
+    }
+
+    private void parseMemberV2(
+            JsonNode node,
+            String source,
+            int recordIndex,
+            List<IngestionRecord<MemberData>> members,
+            List<IngestionFailure> failures) {
+        String payload = node.toString();
+        if (!node.isObject()) {
+            failures.add(failure("member", source, recordIndex, payload, "Expected a JSON object"));
+            return;
+        }
+
+        List<String> errors = unexpectedFields(node, MEMBER_V2_FIELDS);
+        MemberV2Response response;
+        try {
+            response = objectMapper.readValue(payload, MemberV2Response.class);
+        } catch (JacksonException exception) {
+            failures.add(failure(
+                    "member", source, recordIndex, payload, "Invalid member structure: " + errorMessage(exception)));
+            return;
+        }
+        MemberData member = memberWithEmptyNames(response.toMemberData());
+        JsonNode mappedNode = objectMapper.valueToTree(member);
+        validateMember(member, mappedNode, errors, false);
+        if (!errors.isEmpty()) {
+            failures.add(failure("member", source, recordIndex, payload, String.join("; ", errors)));
+            return;
+        }
+        members.add(new IngestionRecord<>(member, source, recordIndex, payload));
+    }
+
+    private MemberData memberWithEmptyNames(MemberData member) {
+        return new MemberData(
+                member.memberKey(),
+                member.firstName() == null ? "" : member.firstName(),
+                member.lastName() == null ? "" : member.lastName(),
+                member.sex(),
+                member.birthYear(),
+                member.preferredLanguage(),
+                member.phone(),
+                member.careManager(),
+                member.riskScore(),
+                member.openGaps(),
+                member.lastContactAt(),
+                member.lastContactOutcome(),
+                member.outreachConsent(),
+                member.enrollmentStatus());
     }
 
     private void parseClaim(
@@ -284,10 +369,10 @@ public class ResourceDataService implements CommandLineRunner {
         return errors;
     }
 
-    private void validateMember(MemberData member, JsonNode node, List<String> errors) {
+    private void validateMember(MemberData member, JsonNode node, List<String> errors, boolean namesRequired) {
         validateText(node, "member_key", member.memberKey(), true, 32, errors);
-        validateText(node, "first_name", member.firstName(), true, 100, errors);
-        validateText(node, "last_name", member.lastName(), true, 100, errors);
+        validateMemberName(node, "first_name", member.firstName(), namesRequired, errors);
+        validateMemberName(node, "last_name", member.lastName(), namesRequired, errors);
         validateText(node, "phone", member.phone(), true, 32, errors);
         validateText(node, "sex", member.sex(), false, 10, errors);
         validateText(node, "preferred_language", member.preferredLanguage(), false, 12, errors);
@@ -340,9 +425,26 @@ public class ResourceDataService implements CommandLineRunner {
             try {
                 Instant.parse(member.lastContactAt());
             } catch (DateTimeParseException exception) {
-                errors.add("last_contact_at must be a valid ISO-8601 instant");
+                try {
+                    LocalDate.parse(member.lastContactAt());
+                } catch (DateTimeParseException invalidDate) {
+                    errors.add("last_contact_at must be a valid ISO-8601 instant or date");
+                }
             }
         }
+    }
+
+    private void validateMemberName(
+            JsonNode node,
+            String field,
+            String value,
+            boolean required,
+            List<String> errors) {
+        JsonNode fieldNode = node.get(field);
+        if (fieldNode == null || fieldNode.isNull()) {
+            return;
+        }
+        validateText(node, field, value, required, 100, errors);
     }
 
     private void validateClaim(ClaimData claim, JsonNode node, List<String> errors) {
