@@ -76,11 +76,6 @@
 			<plugin>
 				<groupId>org.springframework.boot</groupId>
 				<artifactId>spring-boot-maven-plugin</artifactId>
-				<configuration>
-					<image>
-						<name>innovacer-assessment:0.0.1-SNAPSHOT</name>
-					</image>
-				</configuration>
 			</plugin>
 		</plugins>
 	</build>

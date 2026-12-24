@@ -2,17 +2,19 @@
 
 ## Run as a container
 
-Build the Spring Boot OCI image with the Maven plugin, then start the service:
+Build the application image with the multi-stage Dockerfile, then start the service:
 
 ```shell
-./mvnw spring-boot:build-image
 cp .env.example .env
 # Replace the placeholder passwords in .env before starting MySQL.
-docker compose up
+docker compose up --build
 ```
 
-On Windows, run `.\mvnw.cmd spring-boot:build-image` instead of `./mvnw`, and
-copy `.env.example` to `.env` in Explorer or with `Copy-Item`.
+On Windows, copy `.env.example` to `.env` in Explorer or with `Copy-Item`.
+The multi-stage Docker build compiles with Maven in a builder image and ships
+only the packaged application and Java runtime in the final image. The EC2
+bootstrap also prunes Docker build cache after building to reduce disk use;
+8 GB is still a tight limit for image layers and MySQL data.
 
 The service listens on port 8080. On startup, member and claim records are
 upserted into MySQL. `GET http://localhost:8080/api/data` returns the persisted
@@ -65,10 +67,11 @@ and claims store both values with a foreign key enforcing that mapping.
 `ec2-user-data.sh` is an Amazon Linux 2023 EC2 user-data script. Make sure the
 repository contains the version you want to deploy, then paste the script into
 the instance's **Advanced details → User data** when launching it. Update
-`REPO_URL` in the script if the repository URL differs. It installs Java 25,
-Docker, and Docker Compose, generates local database passwords, builds the
-image on the instance, and starts the service. Allow inbound port 8080 from
-trusted client IPs in the instance's security group.
+`REPO_URL` in the script if the repository URL differs. It installs Docker and
+Docker Compose, generates local database passwords, builds the image on the
+instance, and starts the service. Java and Maven run only inside the temporary
+builder image. Allow inbound port 8080 from trusted client IPs in the instance's
+security group.
 
 ## Architecture
 

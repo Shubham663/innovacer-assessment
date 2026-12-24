@@ -18,6 +18,9 @@ services:
 
   innovacer-assessment:
     image: innovacer-assessment:0.0.1-SNAPSHOT
+    build:
+      context: .
+      dockerfile: Dockerfile
     restart: unless-stopped
     ports:
       - "8080:8080"
